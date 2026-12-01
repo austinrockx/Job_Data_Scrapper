@@ -48,7 +48,7 @@ from companies import COMPANIES, COMPANIES_BY_KEY
 PAGE_SIZE   = 10                          # Eightfold caps these tenants at 10/page
 MAX_WORKERS = 3                           # Eightfold rate-limits aggressively; keep low
 REQUEST_TIMEOUT_SEC = 30
-INTER_PAGE_DELAY_SEC  = 0.10              # pause between listing pages
+LISTING_WORKERS = 4                       # listing pages are lighter than detail fetches
 DETAIL_JITTER_MIN_SEC = 0.25              # per-worker delay before each detail fetch
 DETAIL_JITTER_MAX_SEC = 0.60
 
@@ -225,7 +225,8 @@ def fmt_posted_date(ts):
 # ----------------------------------------------------------------------------
 
 def collect_all_listings(company):
-    """Paginate the search endpoint until all entry-level postings are gathered."""
+    """Paginate the search endpoint (concurrently) until all entry-level
+    postings are gathered."""
     print(f"[1/3] [{company.display_name}] Fetching listing pages...")
     first = fetch_search_page(company, 0)
     total = first["data"]["count"]
@@ -233,20 +234,47 @@ def collect_all_listings(company):
 
     positions = list(first["data"]["positions"])
     num_pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
-    print(f"      paginating {num_pages} pages of {PAGE_SIZE}...")
+    print(f"      paginating {num_pages} pages of {PAGE_SIZE} "
+          f"(concurrency={LISTING_WORKERS})...")
 
-    for page_idx in range(1, num_pages):
+    def fetch_page(page_idx):
         start = page_idx * PAGE_SIZE
-        try:
-            data = fetch_search_page(company, start)
-            positions.extend(data["data"]["positions"])
-        except Exception as e:
-            print(f"      [WARN] page {page_idx} (start={start}) failed: {e}",
-                  file=sys.stderr)
-        if (page_idx + 1) % 10 == 0:
-            print(f"      ... page {page_idx+1}/{num_pages} "
-                  f"({len(positions)} positions collected)")
-        time.sleep(INTER_PAGE_DELAY_SEC)
+        data = fetch_search_page(company, start)
+        return data["data"]["positions"]
+
+    failed_pages = []
+    completed = 0
+    with ThreadPoolExecutor(max_workers=LISTING_WORKERS) as ex:
+        future_to_page = {ex.submit(fetch_page, i): i for i in range(1, num_pages)}
+        for fut in as_completed(future_to_page):
+            page_idx = future_to_page[fut]
+            try:
+                positions.extend(fut.result())
+            except Exception as e:
+                print(f"      [WARN] page {page_idx} failed: {e}", file=sys.stderr)
+                failed_pages.append(page_idx)
+            completed += 1
+            if completed % 50 == 0 or completed == len(future_to_page):
+                print(f"      ... {completed}/{len(future_to_page)} remaining pages fetched "
+                      f"({len(positions)} positions collected)")
+
+    # A cluster of page failures is usually a short-lived WAF block, not a
+    # permanent one — by the time the rest of the pages are done, it's
+    # likely cleared. One sequential retry pass recovers those pages instead
+    # of silently losing them.
+    if failed_pages:
+        print(f"      retrying {len(failed_pages)} failed page(s) sequentially...")
+        still_failed = []
+        for page_idx in failed_pages:
+            try:
+                positions.extend(fetch_page(page_idx))
+            except Exception as e:
+                print(f"      [WARN] page {page_idx} failed again on retry: {e}",
+                      file=sys.stderr)
+                still_failed.append(page_idx)
+        recovered = len(failed_pages) - len(still_failed)
+        print(f"      recovered {recovered}/{len(failed_pages)} page(s) on retry"
+              + (f"; {len(still_failed)} permanently lost" if still_failed else ""))
 
     # Deduplicate by Eightfold id (in case the list shifted mid-scrape)
     seen, deduped = set(), []
@@ -295,85 +323,116 @@ def fetch_clearance_verdicts(company, positions):
     return results
 
 
-def write_outputs(all_results):
+def _read_existing_rows(path, run_company_names):
+    """Reads a previously-written combined CSV and returns the rows whose
+    company is NOT one we just (re)scraped — i.e. the rows a partial
+    --companies run must not clobber."""
+    if not os.path.exists(path):
+        return []
+    with open(path, "r", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    return [r for r in rows if r.get("company") not in run_company_names]
+
+
+def _write_or_remove(path, fieldnames, rows):
+    if not rows:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    rows.sort(key=lambda r: r.get("posted_date", ""), reverse=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerows(rows)
+
+
+def write_outputs(all_results, selected):
     """all_results: list of (company, position, verdict, sections, err) tuples
-    across every company that was scraped this run."""
+    for every company scraped THIS run. selected: the Company objects that
+    were run this time — used to merge with (rather than clobber) any other
+    companies' rows already sitting in the combined CSVs from a prior run."""
     print(f"\n[3/3] Writing combined output CSVs...")
 
     counts = {"Yes": 0, "No": 0, "Unknown": 0, "Forbidden": 0, "Error": 0}
     for _, _, c, _, _ in all_results:
         counts[c] = counts.get(c, 0) + 1
 
-    print(f"      clearance summary (all companies):")
+    print(f"      clearance summary ({', '.join(c.display_name for c in selected)}):")
     for k in ("No", "Yes", "Unknown", "Forbidden", "Error"):
         print(f"        {k:9s}: {counts.get(k, 0)}")
 
-    # --- main output: clearance == No ---
-    keep = [(co, p, sec) for co, p, c, sec, _ in all_results if c == "No"]
-    keep.sort(key=lambda x: x[1].get("postedTs") or 0, reverse=True)
+    run_company_names = {c.display_name for c in selected}
 
-    with open(NO_CSV, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow([
-            "company", "req_id", "title", "department", "location",
-            "work_location_option", "posted_date", "url",
-            "full_description",
-        ])
-        for co, p, sec in keep:
-            url = f"{co.base_url}{p.get('positionUrl', '')}"
-            locs = p.get("standardizedLocations") or p.get("locations") or []
-            w.writerow([
-                co.display_name,
-                p.get("displayJobId", ""),
-                p.get("name", ""),
-                p.get("department", ""),
-                "; ".join(locs),
-                p.get("workLocationOption", ""),
-                fmt_posted_date(p.get("postedTs")),
-                url,
-                sec.get("full_description", ""),
-            ])
-    print(f"      wrote {len(keep)} jobs -> {os.path.basename(NO_CSV)}")
+    # --- main output: clearance == No ---
+    no_fields = ["company", "req_id", "title", "department", "location",
+                 "work_location_option", "posted_date", "url", "full_description"]
+    new_no_rows = []
+    for co, p, c, sec, _ in all_results:
+        if c != "No":
+            continue
+        url = f"{co.base_url}{p.get('positionUrl', '')}"
+        locs = p.get("standardizedLocations") or p.get("locations") or []
+        new_no_rows.append({
+            "company": co.display_name,
+            "req_id": p.get("displayJobId", ""),
+            "title": p.get("name", ""),
+            "department": p.get("department", ""),
+            "location": "; ".join(locs),
+            "work_location_option": p.get("workLocationOption", ""),
+            "posted_date": fmt_posted_date(p.get("postedTs")),
+            "url": url,
+            "full_description": sec.get("full_description", ""),
+        })
+    no_rows = _read_existing_rows(NO_CSV, run_company_names) + new_no_rows
+    _write_or_remove(NO_CSV, no_fields, no_rows)
+    print(f"      wrote {len(no_rows)} jobs -> {os.path.basename(NO_CSV)} "
+          f"({len(new_no_rows)} from this run)")
 
     # --- secondary output: jobs where the clearance signal was missing/ambiguous ---
-    unknowns = [(co, p, sec) for co, p, c, sec, _ in all_results if c == "Unknown"]
-    if unknowns:
-        with open(UNKNOWN_CSV, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow([
-                "company", "req_id", "title", "department", "url", "full_description",
-            ])
-            for co, p, sec in unknowns:
-                url = f"{co.base_url}{p.get('positionUrl', '')}"
-                w.writerow([
-                    co.display_name,
-                    p.get("displayJobId", ""),
-                    p.get("name", ""),
-                    p.get("department", ""),
-                    url,
-                    sec.get("full_description", ""),
-                ])
-        print(f"      wrote {len(unknowns)} jobs -> "
-              f"{os.path.basename(UNKNOWN_CSV)} (manual review)")
+    unknown_fields = ["company", "req_id", "title", "department", "url", "full_description"]
+    new_unknown_rows = []
+    for co, p, c, sec, _ in all_results:
+        if c != "Unknown":
+            continue
+        url = f"{co.base_url}{p.get('positionUrl', '')}"
+        new_unknown_rows.append({
+            "company": co.display_name,
+            "req_id": p.get("displayJobId", ""),
+            "title": p.get("name", ""),
+            "department": p.get("department", ""),
+            "url": url,
+            "full_description": sec.get("full_description", ""),
+        })
+    unknown_rows = _read_existing_rows(UNKNOWN_CSV, run_company_names) + new_unknown_rows
+    _write_or_remove(UNKNOWN_CSV, unknown_fields, unknown_rows)
+    if unknown_rows:
+        print(f"      wrote {len(unknown_rows)} jobs -> "
+              f"{os.path.basename(UNKNOWN_CSV)} (manual review; "
+              f"{len(new_unknown_rows)} from this run)")
 
     # --- tertiary output: jobs the detail endpoint returned 403 for ---
-    forbiddens = [(co, p) for co, p, c, _, _ in all_results if c == "Forbidden"]
-    if forbiddens:
-        with open(FORBIDDEN_CSV, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(["company", "req_id", "title", "department", "location", "public_url"])
-            for co, p in forbiddens:
-                locs = p.get("standardizedLocations") or p.get("locations") or []
-                w.writerow([
-                    co.display_name,
-                    p.get("displayJobId", ""),
-                    p.get("name", ""),
-                    p.get("department", ""),
-                    "; ".join(locs),
-                    f"{co.base_url}/careers/job/{p.get('id')}",
-                ])
-        print(f"      wrote {len(forbiddens)} jobs -> "
-              f"{os.path.basename(FORBIDDEN_CSV)} (403 — likely internal-only or withdrawn)")
+    forbidden_fields = ["company", "req_id", "title", "department", "location",
+                         "posted_date", "url"]
+    new_forbidden_rows = []
+    for co, p, c, _, _ in all_results:
+        if c != "Forbidden":
+            continue
+        locs = p.get("standardizedLocations") or p.get("locations") or []
+        new_forbidden_rows.append({
+            "company": co.display_name,
+            "req_id": p.get("displayJobId", ""),
+            "title": p.get("name", ""),
+            "department": p.get("department", ""),
+            "location": "; ".join(locs),
+            "posted_date": fmt_posted_date(p.get("postedTs")),
+            "url": f"{co.base_url}/careers/job/{p.get('id')}",
+        })
+    forbidden_rows = _read_existing_rows(FORBIDDEN_CSV, run_company_names) + new_forbidden_rows
+    _write_or_remove(FORBIDDEN_CSV, forbidden_fields, forbidden_rows)
+    if forbidden_rows:
+        print(f"      wrote {len(forbidden_rows)} jobs -> "
+              f"{os.path.basename(FORBIDDEN_CSV)} (403 — likely internal-only or "
+              f"withdrawn; {len(new_forbidden_rows)} from this run)")
 
     errors = [(co, p, err) for co, p, c, _, err in all_results if c == "Error"]
     if errors:
@@ -457,7 +516,7 @@ def main():
     for company in selected:
         all_results.extend(run_company(company))
 
-    write_outputs(all_results)
+    write_outputs(all_results, selected)
 
     elapsed = time.time() - start_time
     print(f"\nDone in {elapsed:.1f}s across {len(selected)} "
