@@ -26,6 +26,10 @@ class Company:
     wd_host: str                 # Workday pod subdomain, e.g. "wd1"
     site: str                    # Workday career-site id, e.g. "EXTERNAL_CAREERS"
     entry_level_keywords: list = field(default_factory=list)  # case-insensitive title match
+    entry_level_title_regex: str = ""  # optional extra, case-SENSITIVE regex on the raw
+        # title (unlike entry_level_keywords) — for a company whose junior-tier signal
+        # isn't a word at all, e.g. GDIT's trailing Roman-numeral "I" tier marker, where
+        # lowercasing first would risk matching a stray lowercase "i".
     clearance_strategy: str = "security_clearance_field"  # see extract_clearance() in job_scraper.py
 
     @property
@@ -57,6 +61,22 @@ COMPANIES = [
             "new grad", "intern",
         ],
         clearance_strategy="security_clearance_type_field",
+    ),
+    Company(
+        key="gdit",
+        display_name="GDIT",
+        tenant="gdit",
+        wd_host="wd5",
+        site="External_Career_Site",
+        entry_level_keywords=[
+            "entry level", "entry-level", "associate", "early career",
+            "new grad", "intern",
+        ],
+        # GDIT titles mostly use Roman-numeral tiers instead of words, e.g.
+        # "Information Systems Security Officer (ISSO) I" vs. "... II"/"... III".
+        # "I" is the junior-most tier — confirmed by sampling the live title list.
+        entry_level_title_regex=r"\bI\b",
+        clearance_strategy="clearance_level_fields",
     ),
 ]
 

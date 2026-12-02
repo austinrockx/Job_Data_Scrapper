@@ -12,7 +12,7 @@ automatic third folder.
 | Folder | Platform | Companies | Status |
 |---|---|---|---|
 | `eightfold/` | Eightfold AI | Northrop Grumman, Lockheed Martin | Mature — see `eightfold/PROJECT_NOTES.md` |
-| `workday/` | Workday (CXS API) | Boeing, RTX | New — see `workday/PROJECT_NOTES.md` |
+| `workday/` | Workday (CXS API) | Boeing, RTX, GDIT | New — see `workday/PROJECT_NOTES.md` |
 
 ## Shared design, independently implemented per platform
 

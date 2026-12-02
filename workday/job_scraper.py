@@ -85,6 +85,27 @@ CLEARANCE_TYPE_RE = re.compile(
 )
 NO_CLEARANCE_TYPE_VALUE_RE = re.compile(r"none|not\s+required|n/a", re.IGNORECASE)
 
+# GDIT's description instead embeds a pair of fields: "Clearance Level Must
+# Currently Possess: <value>" / "Clearance Level Must Be Able to Obtain:
+# <value>", followed by a separate "Public Trust/Other Required: <value>"
+# field. Confirmed live:
+#   Both "None"                                    -> No  (even if Public
+#                                                      Trust/Other Required
+#                                                      names a background-
+#                                                      check tier like
+#                                                      "NACLC (T3)" — same
+#                                                      treatment as NGC/
+#                                                      Lockheed's "Public
+#                                                      Trust" allowlist entry)
+#   Both "Top Secret/SCI"                          -> Yes
+CLEARANCE_LEVEL_RE = re.compile(
+    r"Clearance\s+Level\s+Must\s+Currently\s+Possess\s*:\s*(.*?)\s*"
+    r"Clearance\s+Level\s+Must\s+Be\s+Able\s+to\s+Obtain\s*:\s*(.*?)\s*"
+    r"Public\s+Trust",
+    re.IGNORECASE,
+)
+NONE_VALUE_RE = re.compile(r"^(none|n/a|not\s+applicable)$", re.IGNORECASE)
+
 POSTED_RELATIVE_RE = re.compile(
     r"Posted\s+(Today|Yesterday|(\d+)\+?\s+Days?\s+Ago)", re.IGNORECASE
 )
@@ -216,6 +237,15 @@ def extract_clearance(company, desc_text):
             return "Unknown"
         return "No" if NO_CLEARANCE_TYPE_VALUE_RE.search(value) else "Yes"
 
+    if company.clearance_strategy == "clearance_level_fields":
+        m = CLEARANCE_LEVEL_RE.search(flat)
+        if not m:
+            return "Unknown"
+        possess, obtain = m.group(1).strip(), m.group(2).strip()
+        if not possess or not obtain:
+            return "Unknown"
+        return "No" if NONE_VALUE_RE.match(possess) and NONE_VALUE_RE.match(obtain) else "Yes"
+
     m = CLEARANCE_FIELD_RE.search(flat)
     if not m:
         return "Unknown"
@@ -243,10 +273,17 @@ def is_entry_level(company, title):
     title_lower = (title or "").lower()
     if SENIOR_TITLE_EXCLUDE_RE.search(title_lower):
         return False
-    return any(
+    if any(
         re.search(r"\b" + re.escape(kw) + r"\b", title_lower)
         for kw in company.entry_level_keywords
-    )
+    ):
+        return True
+    if company.entry_level_title_regex:
+        # Case-sensitive, against the raw (non-lowercased) title — e.g. GDIT's
+        # Roman-numeral "I" tier marker, where lowercasing first would risk
+        # matching a stray lowercase "i".
+        return bool(re.search(company.entry_level_title_regex, title or ""))
+    return False
 
 
 # ----------------------------------------------------------------------------

@@ -12,6 +12,7 @@ no-clearance results to a combined CSV.
 |---|---|---|---|---|
 | Boeing | `boeing` | `wd1` | `EXTERNAL_CAREERS` | `security_clearance_field` |
 | RTX (Raytheon/Collins/Pratt & Whitney) | `globalhr` | `wd5` | `REC_RTX_Ext_Gateway` | `security_clearance_type_field` |
+| GDIT (General Dynamics IT) | `gdit` | `wd5` | `External_Career_Site` | `clearance_level_fields` |
 
 RTX's own Workday tenant slug is `globalhr`, not `rtx` — confirmed live
 against the public CXS API; `key="rtx"` in `companies.py` is just our
@@ -20,11 +21,43 @@ slug. RTX is also ~5.6x the scale of Boeing (~4,290 total postings vs.
 ~760), so expect listing pagination and rate-limiting to take
 proportionally longer.
 
-GDIT (General Dynamics IT) identified but **not yet added** — a different
-Workday tenant with its own facets and likely its own clearance-field
-wording; don't assume Boeing's or RTX's regex/keywords transfer without
-checking live postings first (that's exactly what differed between Boeing
-and RTX — see "Clearance signal" below).
+**GDIT needs much more caution than Boeing/RTX — read this before
+re-scraping it.** Its tenant doesn't throttle like the others: instead of
+clean HTTP 429s with `Retry-After`, it was observed silently degrading
+responses after a handful of requests at Boeing/RTX-normal pace — HTTP
+200, but `total` dropped sharply (e.g. 841 → 127) and every `jobPostings`
+entry shrank to just `{"bulletFields": [...]}` with `title`/`externalPath`/
+etc. missing. This persisted through a 20s cooldown and a realistic
+browser `User-Agent`, so treat it as a longer-duration throttle/WAF state,
+not a per-request block. A full scrape (60 listing pages + ~29 detail
+fetches) completed cleanly at `LISTING_WORKERS=1`, `MAX_WORKERS=1`,
+`DETAIL_JITTER_*_SEC=(2.0, 4.0)` — these are *not* the module's shared
+defaults (which stay tuned for Boeing/RTX); GDIT was run via a small
+wrapper script that monkey-patches those constants rather than lowering
+them globally. If re-scraping GDIT, do the same (or add a per-company
+pacing override to `companies.py` if this becomes permanent), and treat a
+response with `total` far below a previously-seen value, or postings
+missing `title`/`externalPath`, as a throttle signal — not as real data.
+
+GDIT also needed its own entry-level signal, not just its own clearance
+wording: unlike Boeing/RTX, most GDIT titles don't use words like
+"associate" or "entry level" at all — they use trailing Roman-numeral
+tiers instead (e.g. *"Information Systems Security Officer (ISSO) I"* vs.
+`... II` / `... III`, confirmed by pulling the full ~1,186-title listing
+and sampling). `entry_level_keywords` alone only caught 5/1,186 postings —
+suspiciously low next to Boeing's 22% and RTX's 1.6% — so `companies.py`
+gained a second, optional `entry_level_title_regex` field: a case-sensitive
+regex matched against the *raw* (non-lowercased) title, for exactly this
+kind of non-word signal. GDIT's is `r"\bI\b"` (word-boundaried so it can't
+match inside `II`/`III`/`IV`); after adding it, matches went to 29/1,186,
+all plausible on inspection. Don't assume this regex is the right one for
+a future Workday company — it's specific to GDIT's title convention.
+
+Don't assume Boeing's or RTX's regex/keywords transfer to a new company
+without checking live postings first — that's exactly what differed
+between Boeing, RTX, and GDIT (three different clearance-field wordings,
+two different entry-level signal types, and now two different
+rate-limiting behaviors).
 
 ## How it works
 
@@ -41,14 +74,24 @@ and RTX — see "Clearance signal" below).
   `filter_experience_level=Entry`. `companies.py`'s
   `entry_level_keywords` list (`"entry level"`, `"associate"`, `"early
   career"`, `"new grad"`, `"intern"`) is matched against each posting's
-  **title** client-side. Boeing often bundles multiple levels into one
-  req title (e.g. *"Design Engineer (Associate, Experienced, or
-  Senior)"*), which the "associate" keyword happens to catch, but this is
-  fundamentally fuzzier than Eightfold's filter — it can both miss
-  genuinely entry-level postings that don't use any of these words and
-  include senior-leaning roles that happen to say "Associate Director" or
-  similar. **If results look off, tune this list first** — check a sample
-  of what got included/excluded against the live postings.
+  **title** client-side (word-boundaried, case-insensitive). Boeing often
+  bundles multiple levels into one req title (e.g. *"Design Engineer
+  (Associate, Experienced, or Senior)"*), which the "associate" keyword
+  happens to catch, but this is fundamentally fuzzier than Eightfold's
+  filter — it can both miss genuinely entry-level postings that don't use
+  any of these words and include senior-leaning roles that happen to say
+  "Associate Director" or similar (a `SENIOR_TITLE_EXCLUDE_RE` in
+  `job_scraper.py` filters out that specific "Associate
+  Director/VP/General Counsel/Principal/Partner/Fellow" pattern, caught by
+  RTX spot-checking — 28/57 of its first no-clearance run were exactly
+  this). GDIT needed a second mechanism entirely: a per-company, optional
+  `entry_level_title_regex` — a case-*sensitive* regex against the raw
+  title, for companies whose junior signal isn't a word at all (GDIT uses
+  trailing Roman-numeral tiers, `entry_level_title_regex=r"\bI\b"`).
+  **If results look off for a new company, tune these first** — check a
+  sample of what got included/excluded against the live postings, and
+  don't assume either mechanism (keyword list or title regex) carries over
+  as-is.
 - **Clearance signal**: a labeled field embedded in the job description —
   but each tenant words it differently, so `extract_clearance()` dispatches
   on `company.clearance_strategy`:
@@ -66,7 +109,19 @@ and RTX — see "Clearance signal" below).
     Captures text between `Security Clearance Type:` and
     `Security Clearance Status:`, then checks the value against
     none/not required/n/a.
-  Either strategy: no match at all → `Unknown`.
+  - GDIT (`clearance_level_fields`): a *third* distinct shape — a pair of
+    fields, `Clearance Level Must Currently Possess: <value>` /
+    `Clearance Level Must Be Able to Obtain: <value>`, immediately
+    followed by a separate `Public Trust/Other Required: <value>` field —
+    confirmed against live postings:
+    - Both `"None"` → No, **even when** `Public Trust/Other Required`
+      names a real background-check tier (e.g. `"NACLC (T3)"`,
+      `"BI Full 6C (T4)"`) — same treatment as NGC/Lockheed's "Public
+      Trust" allowlist entry in the Eightfold version.
+    - Both `"Top Secret/SCI"` → Yes
+    Captures both "Clearance Level" values (stopping at `Public Trust`),
+    then checks whether *both* match none/n/a/not applicable.
+  Any strategy: no match at all → `Unknown`.
 - **No `department` field** anywhere in Workday's listing or detail
   payload, unlike Eightfold — the output CSV simply doesn't have that
   column for this version.
