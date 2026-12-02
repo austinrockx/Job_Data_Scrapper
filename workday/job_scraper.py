@@ -204,8 +204,13 @@ def extract_clearance(desc_text):
 
 
 def is_entry_level(company, title):
+    """Word-boundary match, not substring — a plain `"intern" in title`
+    check false-positives on titles containing "International"."""
     title_lower = (title or "").lower()
-    return any(kw in title_lower for kw in company.entry_level_keywords)
+    return any(
+        re.search(r"\b" + re.escape(kw) + r"\b", title_lower)
+        for kw in company.entry_level_keywords
+    )
 
 
 # ----------------------------------------------------------------------------
