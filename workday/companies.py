@@ -7,6 +7,12 @@ like Eightfold's filter_experience_level, so entry_level_keywords is a
 client-side title match instead — weaker than Eightfold's filter, so if
 results look off (missing postings that are clearly entry-level, or
 including ones that aren't), tune this list first.
+
+Each Workday tenant also words its clearance field differently — RTX's
+"Security Clearance Type: <value>" is not Boeing's "Security Clearance:
+<value>". See clearance_strategy and extract_clearance() in job_scraper.py;
+don't assume one company's regex transfers to a new one without checking
+live postings first.
 """
 
 from dataclasses import dataclass, field
@@ -20,6 +26,7 @@ class Company:
     wd_host: str                 # Workday pod subdomain, e.g. "wd1"
     site: str                    # Workday career-site id, e.g. "EXTERNAL_CAREERS"
     entry_level_keywords: list = field(default_factory=list)  # case-insensitive title match
+    clearance_strategy: str = "security_clearance_field"  # see extract_clearance() in job_scraper.py
 
     @property
     def base_url(self):
@@ -37,6 +44,19 @@ COMPANIES = [
             "entry level", "entry-level", "associate", "early career",
             "new grad", "intern",
         ],
+        clearance_strategy="security_clearance_field",
+    ),
+    Company(
+        key="rtx",
+        display_name="RTX",
+        tenant="globalhr",
+        wd_host="wd5",
+        site="REC_RTX_Ext_Gateway",
+        entry_level_keywords=[
+            "entry level", "entry-level", "associate", "early career",
+            "new grad", "intern",
+        ],
+        clearance_strategy="security_clearance_type_field",
     ),
 ]
 

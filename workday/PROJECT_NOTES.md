@@ -8,15 +8,23 @@ no-clearance results to a combined CSV.
 
 ## Companies supported
 
-| Company | Tenant | Pod | Site |
-|---|---|---|---|
-| Boeing | `boeing` | `wd1` | `EXTERNAL_CAREERS` |
+| Company | Tenant | Pod | Site | Clearance strategy |
+|---|---|---|---|---|
+| Boeing | `boeing` | `wd1` | `EXTERNAL_CAREERS` | `security_clearance_field` |
+| RTX (Raytheon/Collins/Pratt & Whitney) | `globalhr` | `wd5` | `REC_RTX_Ext_Gateway` | `security_clearance_type_field` |
 
-Other Workday-based primes identified but **not yet added**: RTX
-(Raytheon/Collins/Pratt & Whitney), GDIT (General Dynamics IT) — each is a
-different Workday tenant with its own facets and likely its own
-clearance-field wording; don't assume Boeing's regex/keywords transfer
-without checking live postings first.
+RTX's own Workday tenant slug is `globalhr`, not `rtx` — confirmed live
+against the public CXS API; `key="rtx"` in `companies.py` is just our
+internal id (cache dir + CSV `company` column), unrelated to the tenant
+slug. RTX is also ~5.6x the scale of Boeing (~4,290 total postings vs.
+~760), so expect listing pagination and rate-limiting to take
+proportionally longer.
+
+GDIT (General Dynamics IT) identified but **not yet added** — a different
+Workday tenant with its own facets and likely its own clearance-field
+wording; don't assume Boeing's or RTX's regex/keywords transfer without
+checking live postings first (that's exactly what differed between Boeing
+and RTX — see "Clearance signal" below).
 
 ## How it works
 
@@ -41,14 +49,24 @@ without checking live postings first.
   include senior-leaning roles that happen to say "Associate Director" or
   similar. **If results look off, tune this list first** — check a sample
   of what got included/excluded against the live postings.
-- **Clearance signal**: a labeled field embedded in the job description
-  (`Security Clearance: <value>`), confirmed against two live postings:
-  - `"Security Clearance: This position does not require a Security Clearance."` → No
-  - `"Security Clearance: This position requires the ability to obtain a U.S. Security Clearance..."` → Yes
-  `extract_clearance()` in `job_scraper.py` flattens whitespace, captures
-  the text between `Security Clearance:` and the next labeled field
-  (`Visa Sponsorship:` or `Shift:`), then checks for "does not require".
-  No match at all → `Unknown`.
+- **Clearance signal**: a labeled field embedded in the job description —
+  but each tenant words it differently, so `extract_clearance()` dispatches
+  on `company.clearance_strategy`:
+  - Boeing (`security_clearance_field`): `Security Clearance: <value>`,
+    confirmed against two live postings:
+    - `"Security Clearance: This position does not require a Security Clearance."` → No
+    - `"Security Clearance: This position requires the ability to obtain a U.S. Security Clearance..."` → Yes
+    Captures text between `Security Clearance:` and the next labeled field
+    (`Visa Sponsorship:` or `Shift:`), then checks for "does not require".
+  - RTX (`security_clearance_type_field`): a *different* structured block —
+    `Security Clearance Type: <value>` followed by `Security Clearance
+    Status: <value>` — confirmed against two live postings:
+    - `"Security Clearance Type: None/Not Required"` → No
+    - `"Security Clearance Type: DoD Clearance: Secret"` → Yes
+    Captures text between `Security Clearance Type:` and
+    `Security Clearance Status:`, then checks the value against
+    none/not required/n/a.
+  Either strategy: no match at all → `Unknown`.
 - **No `department` field** anywhere in Workday's listing or detail
   payload, unlike Eightfold — the output CSV simply doesn't have that
   column for this version.

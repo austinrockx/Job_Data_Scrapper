@@ -2,20 +2,22 @@
 """
 Entry-level job scraper for defense primes on the Workday platform.
 
-Scrapes each company configured in companies.py (currently Boeing only)
-via Workday's public CXS JSON API, fetches each detail page, and filters
-to postings that don't require security clearance to start.
+Scrapes each company configured in companies.py (Boeing, RTX) via
+Workday's public CXS JSON API, fetches each detail page, and filters to
+postings that don't require security clearance to start.
 
 Workday has no server-side experience-level facet (unlike Eightfold's
 filter_experience_level), so "entry level" is approximated client-side by
 matching company.entry_level_keywords against each posting's title. This
 is weaker than Eightfold's server-side filter — see companies.py.
 
-Clearance is read from a labeled field embedded in the job description,
-structurally similar to NGC's approach but different wording. Confirmed
-live against Boeing postings:
-    "Security Clearance: This position does not require a Security Clearance."  -> No
-    "Security Clearance: This position requires the ability to obtain..."       -> Yes
+Clearance is read from a labeled field embedded in the job description —
+each tenant words it differently, dispatched via company.clearance_strategy
+(see extract_clearance()). Confirmed live:
+    Boeing: "Security Clearance: This position does not require a Security Clearance."  -> No
+            "Security Clearance: This position requires the ability to obtain..."        -> Yes
+    RTX:    "Security Clearance Type: None/Not Required"      -> No
+            "Security Clearance Type: DoD Clearance: Secret"  -> Yes
 
 Output (combined across all companies, with a "company" column):
     entry_level_no_clearance.csv      - jobs classified "No"
@@ -72,6 +74,16 @@ CLEARANCE_FIELD_RE = re.compile(
     re.IGNORECASE,
 )
 NO_CLEARANCE_PHRASE_RE = re.compile(r"does\s+not\s+require", re.IGNORECASE)
+
+# RTX's description instead embeds "Security Clearance Type: <value>" followed
+# by "Security Clearance Status: <value>" — confirmed live:
+#   "Security Clearance Type: None/Not Required"      -> No
+#   "Security Clearance Type: DoD Clearance: Secret"   -> Yes
+CLEARANCE_TYPE_RE = re.compile(
+    r"Security\s+Clearance\s+Type\s*:\s*(.*?)(?=\s+Security\s+Clearance\s+Status\s*:|\Z)",
+    re.IGNORECASE,
+)
+NO_CLEARANCE_TYPE_VALUE_RE = re.compile(r"none|not\s+required|n/a", re.IGNORECASE)
 
 POSTED_RELATIVE_RE = re.compile(
     r"Posted\s+(Today|Yesterday|(\d+)\+?\s+Days?\s+Ago)", re.IGNORECASE
@@ -191,9 +203,19 @@ def parse_posted_date(posted_on_text):
     return d.isoformat()
 
 
-def extract_clearance(desc_text):
-    """Returns 'Yes', 'No', or 'Unknown'."""
+def extract_clearance(company, desc_text):
+    """Returns 'Yes', 'No', or 'Unknown'. Dispatches on company.clearance_strategy
+    since each Workday tenant words its clearance field differently."""
     flat = re.sub(r"\s+", " ", desc_text)
+    if company.clearance_strategy == "security_clearance_type_field":
+        m = CLEARANCE_TYPE_RE.search(flat)
+        if not m:
+            return "Unknown"
+        value = m.group(1).strip()
+        if not value:
+            return "Unknown"
+        return "No" if NO_CLEARANCE_TYPE_VALUE_RE.search(value) else "Yes"
+
     m = CLEARANCE_FIELD_RE.search(flat)
     if not m:
         return "Unknown"
@@ -203,10 +225,24 @@ def extract_clearance(desc_text):
     return "No" if NO_CLEARANCE_PHRASE_RE.search(value) else "Yes"
 
 
+# RTX titles "Associate Director", "Associate Director/CFO", "...Associate
+# Director" (word order varies) for senior management roles — "associate"
+# there is a sub-tier of an executive title, not a junior-level signal.
+# Confirmed: 28/57 of RTX's first no-clearance run were these before this
+# exclusion (Boeing has no such pattern, so this doesn't affect it).
+SENIOR_TITLE_EXCLUDE_RE = re.compile(
+    r"associate\s+(director|vice\s+president|vp|general\s+counsel|principal|partner|fellow)"
+    r"|(director|vice\s+president|vp|general\s+counsel|principal|partner|fellow)[,:\s]*associate\b",
+    re.IGNORECASE,
+)
+
+
 def is_entry_level(company, title):
     """Word-boundary match, not substring — a plain `"intern" in title`
     check false-positives on titles containing "International"."""
     title_lower = (title or "").lower()
+    if SENIOR_TITLE_EXCLUDE_RE.search(title_lower):
+        return False
     return any(
         re.search(r"\b" + re.escape(kw) + r"\b", title_lower)
         for kw in company.entry_level_keywords
@@ -296,7 +332,7 @@ def fetch_clearance_verdicts(company, postings):
             info = d["jobPostingInfo"]
             desc_html = info.get("jobDescription", "") or ""
             desc_text = html_to_text(desc_html)
-            verdict = extract_clearance(desc_text)
+            verdict = extract_clearance(company, desc_text)
             sections = {
                 "full_description": desc_text,
                 "jobReqId": info.get("jobReqId", ""),
